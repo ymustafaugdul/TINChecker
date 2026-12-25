@@ -61,7 +61,7 @@ class VbaRegExp:
         self.Global = False
 
     def Test(self, value):
-        flags = re.IGNORECASE if self.IgnoreCase else 0
+        flags = re.ASCII | (re.IGNORECASE if self.IgnoreCase else 0)
         return re.fullmatch(self.Pattern, str(unwrap(value)), flags) is not None
 
 
@@ -118,7 +118,8 @@ def Left(value, length):
 
 
 def Right(value, length):
-    return str(unwrap(value))[-int(unwrap(length)) :]
+    value = str(unwrap(value))
+    return value[max(0, len(value) - int(unwrap(length))):]
 
 
 def Replace(value, find, repl):
@@ -138,14 +139,8 @@ def LCase(value):
 
 
 def IsNumeric(value):
-    value = str(unwrap(value)).strip()
-    if value == '':
-        return False
-    try:
-        float(value)
-        return True
-    except ValueError:
-        return False
+    # float() would also accept '1e5', 'nan', '1_0' and non-ASCII digits.
+    return re.fullmatch(r'[0-9]+', str(unwrap(value)).strip()) is not None
 
 
 def CInt(value):
@@ -216,7 +211,7 @@ def IsDate(value):
 
 
 def IsAllDigits(value):
-    return str(unwrap(value)).isdigit()
+    return re.fullmatch(r'[0-9]+', str(unwrap(value))) is not None
 
 
 def CalculateCheckDigit(value, weights):
@@ -272,7 +267,7 @@ def vba_like(value, pattern):
     while i < len(pattern):
         ch = pattern[i]
         if ch == '#':
-            regex += r'\d'
+            regex += '[0-9]'
         elif ch == '?':
             regex += '.'
         elif ch == '*':
@@ -3694,7 +3689,7 @@ def ValidateSwedenTIN(tin, errorMsg):
     if is12Digits:
         fullYear = CInt(centuryPart + yearPart)
     else:
-        currentYearVar = VBA.year(VBA.VBA.Date)
+        currentYearVar = VBA.year(date.today())
         currentCentury = 0
         currentCentury = (currentYearVar // 100) * 100
         fullYear = currentCentury + CInt(yearPart)

@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import threading
 import time
+import urllib.request
 import webbrowser
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, abort, jsonify, render_template_string, request
+from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from tin_checker_core import load_countries, validate_bulk_entries, validate_many, validate_tin
+from tin_checker_core import load_countries, validate_bulk_entries, validate_tin
+
+APP_ID = "TINChecker"
 
 
 I18N = {
@@ -51,6 +54,9 @@ I18N = {
         "noRows": "Doğrulanacak kayıt bulunamadı.",
         "csvNoData": "İndirilecek toplu sonuç yok.",
         "genericError": "Bir hata oluştu.",
+        "offlineError": "Uygulamaya ulaşılamıyor. TINChecker kapanmış olabilir; yeniden başlatın.",
+        "quit": "Uygulamayı Kapat",
+        "quitDone": "Uygulama kapatıldı. Bu sekmeyi kapatabilirsiniz.",
     },
     "en": {
         "pageTitle": "TIN Checker",
@@ -89,6 +95,9 @@ I18N = {
         "noRows": "No records to validate.",
         "csvNoData": "There are no bulk results to download.",
         "genericError": "An error occurred.",
+        "offlineError": "The application cannot be reached. TINChecker may have been closed; start it again.",
+        "quit": "Quit Application",
+        "quitDone": "The application has been closed. You can close this tab.",
     },
 }
 
@@ -369,6 +378,7 @@ HTML = r"""
         <div class="actions">
           <button type="button" class="lang-btn active" data-lang="tr">TR</button>
           <button type="button" class="lang-btn" data-lang="en">EN</button>
+          <button type="button" id="quit" data-i18n="quit"></button>
         </div>
       </div>
 
@@ -436,7 +446,7 @@ HTML = r"""
   <script>
     const countriesByLang = {{ countries_by_lang|safe }};
     const i18n = {{ i18n|safe }};
-    const state = { lang: "tr", lastBulkPayload: null };
+    const state = { lang: "tr", lastBulkPayload: null, lastSingleRequest: null, lastBulkRequest: null };
 
     const $ = (id) => document.getElementById(id);
 
@@ -483,6 +493,7 @@ HTML = r"""
 
     function resetSingle() {
       $("single-tin").value = "";
+      state.lastSingleRequest = null;
       setPlaceholder("single-output", "singlePlaceholder");
       $("error").textContent = "";
     }
@@ -490,6 +501,7 @@ HTML = r"""
     function resetBulk() {
       $("bulk-groups").innerHTML = "";
       state.lastBulkPayload = null;
+      state.lastBulkRequest = null;
       addBulkGroup();
       setPlaceholder("bulk-summary", "summaryPlaceholder");
       setPlaceholder("bulk-output", "detailsPlaceholder");
@@ -528,12 +540,17 @@ HTML = r"""
     }
 
     async function postJson(url, payload) {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await response.json();
+      let response;
+      try {
+        response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-TIN-Checker": "1" },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        throw new Error(t("offlineError"));
+      }
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || t("genericError"));
       return data;
     }
@@ -621,6 +638,38 @@ HTML = r"""
       })).filter((entry) => entry.countryCode && entry.values.length);
     }
 
+    async function runSingle() {
+      if (!state.lastSingleRequest) return;
+      $("error").textContent = "";
+      try {
+        const payload = await postJson("/api/validate/single", { lang: state.lang, ...state.lastSingleRequest });
+        $("single-output").className = "";
+        $("single-output").innerHTML = renderResult(payload);
+      } catch (error) {
+        $("error").textContent = error.message;
+      }
+    }
+
+    async function runBulk() {
+      if (!state.lastBulkRequest) return;
+      $("error").textContent = "";
+      try {
+        const payload = await postJson("/api/validate/bulk", { lang: state.lang, entries: state.lastBulkRequest });
+        $("bulk-summary").className = "";
+        $("bulk-output").className = "";
+        renderBulk(payload);
+      } catch (error) {
+        $("error").textContent = error.message;
+      }
+    }
+
+    function csvCell(cell) {
+      let text = String(cell ?? "");
+      // Excel would run a cell that starts with one of these as a formula.
+      if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+      return `"${text.replace(/"/g, '""')}"`;
+    }
+
     function downloadCsv() {
       const payload = state.lastBulkPayload;
       if (!payload || !payload.groups?.length) {
@@ -633,8 +682,9 @@ HTML = r"""
           lines.push([result.countryCode, result.vkn, result.isValid, resultMessage(result)]);
         }
       }
-      const csv = lines.map((row) => row.map((cell) => `"${String(cell ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const csv = lines.map((row) => row.map(csvCell).join(",")).join("\r\n");
+      // Without the byte order mark Excel garbles Turkish characters.
+      const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -652,6 +702,8 @@ HTML = r"""
         button.addEventListener("click", () => {
           state.lang = button.dataset.lang;
           updateTexts();
+          runSingle();
+          runBulk();
         });
       });
 
@@ -664,20 +716,10 @@ HTML = r"""
         });
       });
 
-      $("single-form").addEventListener("submit", async (event) => {
+      $("single-form").addEventListener("submit", (event) => {
         event.preventDefault();
-        $("error").textContent = "";
-        try {
-          const payload = await postJson("/api/validate/single", {
-            lang: state.lang,
-            countryCode: $("single-country").value,
-            tin: $("single-tin").value,
-          });
-          $("single-output").className = "";
-          $("single-output").innerHTML = renderResult(payload);
-        } catch (error) {
-          $("error").textContent = error.message;
-        }
+        state.lastSingleRequest = { countryCode: $("single-country").value, tin: $("single-tin").value };
+        runSingle();
       });
 
       $("reset-single").addEventListener("click", resetSingle);
@@ -685,21 +727,19 @@ HTML = r"""
       $("reset-bulk").addEventListener("click", resetBulk);
       $("download-csv").addEventListener("click", downloadCsv);
 
-      $("run-bulk").addEventListener("click", async () => {
-        $("error").textContent = "";
+      $("run-bulk").addEventListener("click", () => {
+        state.lastBulkRequest = gatherBulkEntries();
+        runBulk();
+      });
+
+      $("quit").addEventListener("click", async () => {
         try {
-          const payload = await postJson("/api/validate/bulk", {
-            lang: state.lang,
-            entries: gatherBulkEntries(),
-          });
-          $("bulk-summary").className = "";
-          $("bulk-output").className = "";
-          renderBulk(payload);
+          await postJson("/api/shutdown", {});
+          document.querySelector(".shell").textContent = t("quitDone");
         } catch (error) {
           $("error").textContent = error.message;
         }
       });
-
     }
 
     window.addEventListener("DOMContentLoaded", init);
@@ -709,8 +749,34 @@ HTML = r"""
 """
 
 
+def _read_payload() -> tuple[dict, str]:
+    payload = request.get_json(force=True, silent=True)
+    if not isinstance(payload, dict):
+        abort(400, "The request body must be a JSON object.")
+    return payload, "tr" if str(payload.get("lang")).strip().lower() == "tr" else "en"
+
+
+def _read_entries(payload: dict) -> list[dict]:
+    entries = payload.get("entries")
+    if entries is None:
+        entries = [{"countryCode": payload.get("countryCode", ""), "values": payload.get("values")}]
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("values") or [], list) for entry in entries
+    ):
+        abort(400, 'Expected "entries": [{"countryCode": "DE", "values": ["..."]}].')
+    return entries
+
+
 def create_app(shutdown_callback=None) -> Flask:
     app = Flask(__name__)
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return jsonify({"error": error.description}), error.code
+
+    @app.get("/api/ping")
+    def ping():
+        return jsonify({"app": APP_ID})
 
     @app.get("/")
     def index():
@@ -730,21 +796,19 @@ def create_app(shutdown_callback=None) -> Flask:
 
     @app.post("/api/validate/single")
     def validate_single():
-        payload = request.get_json(force=True)
-        lang = (payload.get("lang") or "en").strip().lower()
+        payload, lang = _read_payload()
         return jsonify(validate_tin(payload.get("countryCode", ""), payload.get("tin", ""), lang))
 
     @app.post("/api/validate/bulk")
     def validate_bulk():
-        payload = request.get_json(force=True)
-        lang = (payload.get("lang") or "en").strip().lower()
-        entries = payload.get("entries")
-        if entries is None:
-            entries = [{"countryCode": payload.get("countryCode", ""), "values": payload.get("values") or []}]
-        return jsonify(validate_bulk_entries(entries, lang))
+        payload, lang = _read_payload()
+        return jsonify(validate_bulk_entries(_read_entries(payload), lang))
 
     @app.post("/api/shutdown")
     def shutdown():
+        # Another website cannot send this header, so it cannot close the app.
+        if request.headers.get("X-TIN-Checker") != "1":
+            abort(403, "Missing X-TIN-Checker header.")
         if shutdown_callback:
             threading.Thread(target=shutdown_callback, daemon=True).start()
         return jsonify({"ok": True})
@@ -752,36 +816,44 @@ def create_app(shutdown_callback=None) -> Flask:
     return app
 
 
-def _find_url(server) -> str:
-    return f"http://127.0.0.1:{server.server_port}/"
+def _is_running(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url}api/ping", timeout=1) as response:
+            return json.load(response).get("app") == APP_ID
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _open_browser(url: str) -> None:
+    if os.getenv("TIN_CHECKER_NO_BROWSER") != "1":
+        webbrowser.open(url)
 
 
 def run_desktop() -> None:
-    holder = {}
+    port = int(os.getenv("TIN_CHECKER_PORT", "8765"))
+    url = f"http://127.0.0.1:{port}/"
+    # The app has no window of its own: starting it again must reuse the running
+    # copy instead of leaving one more hidden process behind.
+    if _is_running(url):
+        _open_browser(url)
+        return
 
     def stop_server() -> None:
-        time.sleep(0.25)
-        holder["server"].shutdown()
+        time.sleep(0.25)  # let the response to /api/shutdown go out
+        server.shutdown()
 
     app = create_app(stop_server)
-    requested_port = int(os.getenv("TIN_CHECKER_PORT", "8765"))
     try:
-        server = make_server("127.0.0.1", requested_port, app)
-    except OSError:
-        server = make_server("127.0.0.1", 0, app)
-    holder["server"] = server
-    url = _find_url(server)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    if os.getenv("TIN_CHECKER_NO_BROWSER") != "1":
-        webbrowser.open(url)
+        server = make_server("127.0.0.1", port, app, threaded=True)
+    except (OSError, SystemExit):  # werkzeug exits when the port is taken
+        server = make_server("127.0.0.1", 0, app, threaded=True)
+    _open_browser(f"http://127.0.0.1:{server.server_port}/")
     try:
-        while True:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                if probe.connect_ex(("127.0.0.1", server.server_port)) != 0:
-                    break
-            time.sleep(0.4)
+        server.serve_forever()
     except KeyboardInterrupt:
-        server.shutdown()
+        pass
+    finally:
+        server.server_close()
 
 
 def main() -> None:
