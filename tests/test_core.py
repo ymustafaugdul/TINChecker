@@ -33,7 +33,7 @@ class TinCheckerCoreTests(unittest.TestCase):
             for sample in samples:
                 with self.subTest(country=country["code"], sample=sample):
                     result = validate_tin(country["code"], sample)
-                    self.assertFalse(str(result.get("errorMsg", "")).startswith("Validation rule failed safely"))
+                    self.assertFalse(str(result.get("errorMsg", "")).__contains__("could not be checked"))
 
     def test_missing_input_returns_controlled_error(self) -> None:
         result = validate_tin("DE", "")
